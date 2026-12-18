@@ -1,0 +1,206 @@
+import os
+import re
+import sqlite3
+import time
+from contextlib import asynccontextmanager
+from typing import Annotated
+
+from dotenv import load_dotenv
+load_dotenv()
+
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Query, Response
+from pydantic import BaseModel, Field, StringConstraints
+from .db import db, hash_password, initialize, new_session, token_hash, verify_password, SESSION_TTL, write_course
+from .generator import generate_course
+
+@asynccontextmanager
+async def lifespan(app):
+    initialize()
+    yield
+
+app = FastAPI(title="Sylva 林间书屋 API", version="0.1.0", lifespan=lifespan)
+
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
+Email = Annotated[str, StringConstraints(strip_whitespace=True, to_lower=True, min_length=3, max_length=254)]
+
+class Credentials(BaseModel):
+    email: Email
+    password: str = Field(min_length=8, max_length=128)
+
+class Register(Credentials):
+    name: Name
+
+class Profile(BaseModel):
+    name: Name
+    bio: str = Field(default="", max_length=400)
+
+class CourseCreate(BaseModel):
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    goal: str = Field(default="", max_length=1000)
+    level: str = Field(default="入门", pattern="^(入门|进阶|高级)$")
+    category: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)] = "个人学习"
+    chapter_count: int = Field(default=4, ge=2, le=8)
+
+class Visibility(BaseModel):
+    is_public: bool
+
+class ProgressUpdate(BaseModel):
+    completed: bool
+
+def public_user(row):
+    return {k: row[k] for k in ("id", "email", "name", "bio")}
+
+def optional_user(sylva_session: Annotated[str | None, Cookie()] = None):
+    if not sylva_session:
+        return None
+    with db() as conn:
+        row = conn.execute(
+            """SELECT u.* FROM users u JOIN sessions s ON u.id=s.user_id
+               WHERE s.token_hash=? AND s.expires_at>?""",
+            (token_hash(sylva_session), int(time.time())),
+        ).fetchone()
+    return public_user(row) if row else None
+
+def require_user(user=Depends(optional_user)):
+    if not user:
+        raise HTTPException(401, "请先登录。")
+    return user
+
+def set_session(response, token):
+    response.set_cookie(
+        "sylva_session", token, max_age=SESSION_TTL, httponly=True,
+        secure=os.environ.get("SESSION_SECURE", "false").lower() == "true",
+        samesite="lax", path="/",
+    )
+
+@app.get("/api/health")
+def health():
+    return {"status":"ok", "demo_enabled":os.environ.get("SYLVA_SEED_DEMO","true").lower()=="true", "generation_mode":"llm" if os.environ.get("LLM_BASE_URL") and os.environ.get("LLM_MODEL") else "template"}
+
+@app.post("/api/auth/register", status_code=201)
+def register(data: Register, response: Response):
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", data.email):
+        raise HTTPException(422, "请输入有效的邮箱地址。")
+    try:
+        with db() as conn:
+            uid = conn.execute(
+                "INSERT INTO users(email,name,password_hash) VALUES (?,?,?)",
+                (data.email, data.name, hash_password(data.password)),
+            ).lastrowid
+            user = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            token = new_session(conn, uid)
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "该邮箱已经注册。")
+    set_session(response, token)
+    return public_user(user)
+
+@app.post("/api/auth/login")
+def login(data: Credentials, response: Response):
+    with db() as conn:
+        user = conn.execute("SELECT * FROM users WHERE email=?", (data.email,)).fetchone()
+        if not user or not verify_password(data.password, user["password_hash"]):
+            raise HTTPException(401, "邮箱或密码不正确。")
+        token = new_session(conn, user["id"])
+    set_session(response, token)
+    return public_user(user)
+
+@app.post("/api/auth/logout")
+def logout(response: Response, sylva_session: Annotated[str | None, Cookie()] = None):
+    if sylva_session:
+        with db() as conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash(sylva_session),))
+    response.delete_cookie("sylva_session", path="/")
+    return {"ok":True}
+
+@app.get("/api/auth/me")
+def me(user=Depends(require_user)):
+    return user
+
+@app.patch("/api/auth/me")
+def profile(data: Profile, user=Depends(require_user)):
+    with db() as conn:
+        conn.execute("UPDATE users SET name=?,bio=? WHERE id=?", (data.name, data.bio.strip(), user["id"]))
+        return public_user(conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone())
+
+COURSE_SELECT = """SELECT c.*,u.name AS author,
+    (SELECT COUNT(*) FROM chapters ch WHERE ch.course_id=c.id) AS chapter_count,
+    (SELECT COUNT(*) FROM progress p JOIN chapters ch ON p.chapter_id=ch.id
+      WHERE ch.course_id=c.id AND p.user_id=?) AS completed_count
+    FROM courses c JOIN users u ON u.id=c.owner_id"""
+
+def serialize_course(row):
+    result = dict(row)
+    result["is_public"] = bool(result["is_public"])
+    return result
+
+def list_courses(scope, page, page_size, search, user):
+    uid = user["id"] if user else -1
+    where = "c.is_public=1" if scope == "public" else "c.owner_id=?"
+    args = [] if scope == "public" else [uid]
+    if search:
+        where += " AND (c.title LIKE ? OR c.description LIKE ? OR c.category LIKE ?)"
+        args += [f"%{search}%"] * 3
+    with db() as conn:
+        total = conn.execute(f"SELECT COUNT(*) FROM courses c WHERE {where}", args).fetchone()[0]
+        rows = conn.execute(
+            f"{COURSE_SELECT} WHERE {where} ORDER BY c.id DESC LIMIT ? OFFSET ?",
+            [uid, *args, page_size, (page-1)*page_size],
+        ).fetchall()
+    return {"items":[serialize_course(r) for r in rows], "total":total, "page":page, "page_size":page_size}
+
+@app.get("/api/courses/public")
+def public_courses(page: int=Query(1,ge=1), page_size: int=Query(9,ge=1,le=50), q: str=Query("",max_length=100), user=Depends(optional_user)):
+    return list_courses("public",page,page_size,q.strip(),user)
+
+@app.get("/api/courses/mine")
+def my_courses(page: int=Query(1,ge=1), page_size: int=Query(9,ge=1,le=50), q: str=Query("",max_length=100), user=Depends(require_user)):
+    return list_courses("mine",page,page_size,q.strip(),user)
+
+@app.post("/api/courses", status_code=201)
+async def create_course(data: CourseCreate, user=Depends(require_user)):
+    try:
+        generated, mode = await generate_course(data.title, data.goal, data.level, data.chapter_count)
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(502, str(exc))
+    with db() as conn:
+        cid = write_course(conn,user["id"],data.title,generated["description"],data.level,data.category,generated["chapters"],mode)
+    return {"id":cid, "generation_mode":mode}
+
+def get_accessible_course(conn, cid, user, owner_only=False):
+    uid = user["id"] if user else -1
+    row = conn.execute(COURSE_SELECT + " WHERE c.id=?", (uid,cid)).fetchone()
+    if not row or (row["owner_id"] != uid and (owner_only or not row["is_public"])):
+        raise HTTPException(404, "课程不存在或没有访问权限。")
+    return row
+
+@app.get("/api/courses/{course_id}")
+def course_detail(course_id: int, user=Depends(optional_user)):
+    with db() as conn:
+        row = get_accessible_course(conn,course_id,user)
+        uid = user["id"] if user else -1
+        chapters = conn.execute(
+            """SELECT ch.*, EXISTS(SELECT 1 FROM progress p WHERE p.chapter_id=ch.id AND p.user_id=?) AS completed
+               FROM chapters ch WHERE ch.course_id=? ORDER BY position""",(uid,course_id)
+        ).fetchall()
+        result = serialize_course(row)
+        result["chapters"] = [{**dict(ch), "completed":bool(ch["completed"])} for ch in chapters]
+        return result
+
+@app.patch("/api/courses/{course_id}/visibility")
+def set_visibility(course_id: int, data: Visibility, user=Depends(require_user)):
+    with db() as conn:
+        get_accessible_course(conn,course_id,user,owner_only=True)
+        conn.execute("UPDATE courses SET is_public=? WHERE id=?", (int(data.is_public),course_id))
+    return {"is_public":data.is_public}
+
+@app.patch("/api/courses/{course_id}/chapters/{chapter_id}/progress")
+def update_progress(course_id: int, chapter_id: int, data: ProgressUpdate, user=Depends(require_user)):
+    with db() as conn:
+        get_accessible_course(conn,course_id,user)
+        if not conn.execute("SELECT 1 FROM chapters WHERE id=? AND course_id=?", (chapter_id,course_id)).fetchone():
+            raise HTTPException(404,"章节不存在。")
+        if data.completed:
+            conn.execute("INSERT OR IGNORE INTO progress VALUES (?,?)", (user["id"],chapter_id))
+        else:
+            conn.execute("DELETE FROM progress WHERE user_id=? AND chapter_id=?", (user["id"],chapter_id))
+    return {"completed":data.completed}
