@@ -1,59 +1,14 @@
 # 林间书屋 Sylva
+最新版本 sylva_v0.2
 ---
 ### 项目介绍
+林间书屋（Sylva） 是一个基于大语言模型（LLM）的个性化自学平台。用户只需输入感兴趣的主题和学习目标，即可生成结构完整、循序渐进的专属课程，涵盖知识讲解、实例分析、章节总结与课后练习。平台同时支持个人课程管理与社区分享，旨在降低自主学习的门槛，让每个人都能按照自己的兴趣与节奏探索知识。
 
-
-### 后端安装/启动
-安装及第一次启动：
-```
-cd sylva/backend
-
-python3 -m venv .venv
-source .venv/bin/activate
-
-pip install -r requirements.txt
-
-cp .env.example .env
-
-uvicorn app.main:app --reload --port 8000
-```
-
-后续启动：
-```
-cd sylva/backend
-cp .env.example .env
-uvicorn app.main:app --reload --port 8000
-```
-
-
-### 前端安装/启动
-安装及第一次启动：
-```
-cd sylva/frontend
-npm ci
-
-cp .env.example .env.local
-
-npm run dev
-```
-
-后续启动：
-```
-cd sylva/frontend
-cp .env.example .env.local
-npm run dev
-```
-
-打开 http://localhost:3000 
-
-### API文档
-http://127.0.0.1:8000/docs
-
-
-### LLM配置
-在 backend/.env 中配置：
-```
-LLM_BASE_URL=https://your-provider.example/v1
-LLM_API_KEY=your-api-key
-LLM_MODEL=your-model-name
-```
+### 更新目标
+下次版本 sylva_v0.3:
+1. 增加渐进式生成，用户无需等待所有章节生成完成即可开始学习
+2. 优化章节生成模板，缩短每个章节内容生成所需的时间
+3. 增加更多可选择的生成章节数（4章-20章都可以选择）
+4. 用户需自己配置模型和api进行生成
+5. 增加生成终止的功能，可以在课程生成过程中进行终止，并保留已完整生成的所有章节到该课程
+6. 新增导出功能，可以将一门课程的教学内容导出为一个 markdown 文件

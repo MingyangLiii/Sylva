@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+backend/data/
+*.db
+*.db-shm
+*.db-wal
+# Node
+frontend/node_modules/
+frontend/.next/
+*.tsbuildinfo
+# Local configuration and logs
+.env
+.env.local
+*.log
+.DS_Store
